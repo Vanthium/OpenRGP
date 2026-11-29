@@ -79,6 +79,48 @@ struct SqttUserEvent {
     std::string name;       // trailing NULs removed
 };
 
+// RGP marker identifiers from Mesa ac_sqtt.h. USER_EVENT markers stay in SqttUserEvent;
+// all other decoded markers are kept in RgpMarker.
+enum class RgpMarkerIdentifier : uint8_t {
+    Event = 0, CbStart = 1, CbEnd = 2, BarrierStart = 3, BarrierEnd = 4,
+    UserEvent = 5, GeneralApi = 6, LayoutTransition = 9, BindPipeline = 0xc, Unknown = 0xff
+};
+const char* rgp_marker_identifier_name(RgpMarkerIdentifier id);
+
+// One non-user RGP marker recovered from SQ_THREAD_TRACE_USERDATA writes. Field presence is explicit:
+// absent Mesa fields export as empty CSV cells rather than a zero that looks like a real value.
+struct RgpMarker {
+    int64_t time = 0;
+    int se = 0;
+    uint8_t me = 0, pipe = 0;
+    RgpMarkerIdentifier identifier = RgpMarkerIdentifier::Unknown;
+    uint8_t ext_dwords = 0;
+    bool has_api_type = false;
+    uint32_t api_type = 0;
+    bool has_cb_id = false;
+    uint32_t cb_id = 0;
+    bool has_cmd_id = false;
+    uint32_t cmd_id = 0;
+    bool has_pso_hash = false;
+    uint64_t pso_hash = 0;
+    bool has_bind_point = false;
+    uint32_t bind_point = 0;
+    bool has_thread_dims = false;
+    uint32_t thread_dims[3] = {0, 0, 0};
+    bool has_queue = false;
+    uint32_t queue = 0;
+    bool has_device_id = false;
+    uint64_t device_id = 0;
+    bool has_queue_flags = false;
+    uint32_t queue_flags = 0;
+    bool has_is_end = false;
+    bool is_end = false;
+    bool has_driver_reason = false;
+    uint32_t driver_reason = 0;
+    bool has_barrier_flags = false;
+    uint32_t barrier_flags[2] = {0, 0};
+};
+
 // s_ttracedata / shader data token (a value a shader wrote into the trace).
 struct SqttShaderData { int64_t time; uint32_t value; int cu, simd, slot; bool priv, shortform; };
 
@@ -103,6 +145,9 @@ struct SqttDecode {
     std::vector<SqttEvent> events;
     std::vector<SqttUserEvent> user_events;
     uint64_t user_events_dropped = 0;
+    std::vector<RgpMarker> rgp_markers;
+    uint64_t rgp_markers_malformed = 0;  // known identifier with an incomplete packet
+    uint64_t rgp_markers_unknown = 0;    // identifier outside Mesa's RGP marker table
     std::vector<SqttShaderData> shader_data;
     std::vector<SqttUtilCounter> util_counters;
     std::vector<SqttOtherSimd> other_simd;

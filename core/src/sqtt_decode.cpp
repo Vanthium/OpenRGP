@@ -22,6 +22,22 @@ const char* inst_cat_name(InstCat c) {
     return n[(int)c];
 }
 
+const char* rgp_marker_identifier_name(RgpMarkerIdentifier id) {
+    switch (id) {
+    case RgpMarkerIdentifier::Event: return "event";
+    case RgpMarkerIdentifier::CbStart: return "cb_start";
+    case RgpMarkerIdentifier::CbEnd: return "cb_end";
+    case RgpMarkerIdentifier::BarrierStart: return "barrier_start";
+    case RgpMarkerIdentifier::BarrierEnd: return "barrier_end";
+    case RgpMarkerIdentifier::UserEvent: return "user_event";
+    case RgpMarkerIdentifier::GeneralApi: return "general_api";
+    case RgpMarkerIdentifier::LayoutTransition: return "layout_transition";
+    case RgpMarkerIdentifier::BindPipeline: return "bind_pipeline";
+    case RgpMarkerIdentifier::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
 const char* user_event_type_name(SqttUserEventType t) {
     switch (t) {
     case SqttUserEventType::Trigger: return "trigger";
@@ -332,91 +348,185 @@ bool user_event_header(uint32_t d, SqttUserEventType& type) {
     return true;
 }
 
-// Skip non-user RGP markers by their Mesa-defined dword counts so payload dwords cannot be
-// mistaken for user-event headers. EXT_DWORDS in the header adds dwords after the base marker.
-bool non_user_marker_length(const std::deque<UserdataDword>& q, size_t& length) {
+// Mesa's RGP marker packet length in dwords. EXT_DWORDS in header bits 4..6 appends dwords.
+// A barrier's layout transitions are separate LAYOUT_TRANSITION markers, not extra BARRIER_END dwords.
+size_t marker_packet_length(const std::deque<UserdataDword>& q, bool& known) {
     const uint32_t head = q.front().data;
     const size_t ext = (head >> 4) & 7;
+    known = true;
     switch (head & 0xf) {
-    case 0: length = ((head >> 31) & 1 ? 6 : 3) + ext; return true;  // EVENT, plus thread dims
-    case 1: length = 4 + ext; return true;                           // CB_START
-    case 2: length = 3 + ext; return true;                           // CB_END
-    case 3: length = 2 + ext; return true;                           // BARRIER_START
-    case 4:                                                          // BARRIER_END
-        if (q.size() < 2) return false;
-        length = 2 + (((q[1].data >> 16) & 0xffff) * 2) + ext;  // one 2-dword marker per transition
-        return true;
-    case 6: length = 1 + ext; return true;                           // GENERAL_API
-    case 9: length = 2 + ext; return true;                           // LAYOUT_TRANSITION
-    case 0xc: length = 3 + ext; return true;                         // BIND_PIPELINE
-    default: return false;
+    case 0: return ((head >> 31) & 1 ? 6 : 3) + ext;  // EVENT, with or without thread dims
+    case 1: return 4 + ext;                           // CB_START
+    case 2: return 3 + ext;                           // CB_END
+    case 3: return 2 + ext;                           // BARRIER_START
+    case 4:                                           // BARRIER_END
+        if (q.size() < 2) return 0;                   // wait for the flush-bit dword
+        return 2 + ext;
+    case 6: return 1 + ext;                           // GENERAL_API
+    case 9: return 2 + ext;                           // LAYOUT_TRANSITION
+    case 0xc: return 3 + ext;                         // BIND_PIPELINE
+    default: known = false; return 1;
     }
 }
 
-// Drain complete user-event markers from one ME/pipe userdata stream. Marker payload dwords carry
-// four little-endian string bytes each; Mesa aligns the length to a dword and omits a NUL when the
-// string length is already a multiple of four.
-void drain_user_events(std::deque<UserdataDword>& q, int se, SqttDecode& out) {
+// Decode a complete non-user RGP marker. Field presence is explicit so the CSV export can leave
+// absent fields empty. Bit layouts follow Mesa 26.1.2 ac_sqtt.h.
+void decode_rgp_marker(const std::deque<UserdataDword>& q, int se, SqttDecode& out) {
+    const uint32_t d0 = q.front().data;
+    const auto id = static_cast<RgpMarkerIdentifier>(d0 & 0xf);
+    if (id == RgpMarkerIdentifier::UserEvent || id == RgpMarkerIdentifier::Unknown ||
+        (id != RgpMarkerIdentifier::Event && id != RgpMarkerIdentifier::CbStart &&
+         id != RgpMarkerIdentifier::CbEnd && id != RgpMarkerIdentifier::BarrierStart &&
+         id != RgpMarkerIdentifier::BarrierEnd && id != RgpMarkerIdentifier::GeneralApi &&
+         id != RgpMarkerIdentifier::LayoutTransition && id != RgpMarkerIdentifier::BindPipeline)) {
+        out.rgp_markers_unknown++;
+        return;
+    }
+
+    RgpMarker marker;
+    marker.time = q.front().time;
+    marker.se = se;
+    marker.me = q.front().me;
+    marker.pipe = q.front().pipe;
+    marker.identifier = id;
+    marker.ext_dwords = static_cast<uint8_t>((d0 >> 4) & 7);
+
+    switch (id) {
+    case RgpMarkerIdentifier::Event:
+        marker.has_api_type = true;
+        marker.api_type = (d0 >> 7) & 0xffffff;
+        marker.has_cb_id = true;
+        marker.cb_id = q[1].data & 0xfffff;
+        marker.has_cmd_id = true;
+        marker.cmd_id = q[2].data;
+        if ((d0 >> 31) & 1) {
+            marker.has_thread_dims = true;
+            for (int i = 0; i < 3; ++i) marker.thread_dims[i] = q[i + 3].data;
+        }
+        break;
+    case RgpMarkerIdentifier::CbStart:
+        marker.has_cb_id = true;
+        marker.cb_id = (d0 >> 7) & 0xfffff;
+        marker.has_queue = true;
+        marker.queue = (d0 >> 27) & 0x1f;
+        marker.has_device_id = true;
+        marker.device_id = static_cast<uint64_t>(q[1].data) | (static_cast<uint64_t>(q[2].data) << 32);
+        marker.has_queue_flags = true;
+        marker.queue_flags = q[3].data;
+        break;
+    case RgpMarkerIdentifier::CbEnd:
+        marker.has_cb_id = true;
+        marker.cb_id = (d0 >> 7) & 0xfffff;
+        marker.has_device_id = true;
+        marker.device_id = static_cast<uint64_t>(q[1].data) | (static_cast<uint64_t>(q[2].data) << 32);
+        break;
+    case RgpMarkerIdentifier::BarrierStart:
+        marker.has_cb_id = true;
+        marker.cb_id = (d0 >> 7) & 0xfffff;
+        marker.has_driver_reason = true;
+        marker.driver_reason = q[1].data & 0x7fffffff;
+        break;
+    case RgpMarkerIdentifier::BarrierEnd:
+        marker.has_cb_id = true;
+        marker.cb_id = (d0 >> 7) & 0xfffff;
+        marker.has_barrier_flags = true;
+        marker.barrier_flags[0] = (d0 >> 27) & 0x1f;
+        marker.barrier_flags[1] = q[1].data;
+        break;
+    case RgpMarkerIdentifier::GeneralApi:
+        marker.has_api_type = true;
+        marker.api_type = (d0 >> 7) & 0xfffff;
+        marker.has_is_end = true;
+        marker.is_end = ((d0 >> 27) & 1) != 0;
+        break;
+    case RgpMarkerIdentifier::BindPipeline:
+        marker.has_bind_point = true;
+        marker.bind_point = (d0 >> 7) & 1;
+        marker.has_cb_id = true;
+        marker.cb_id = (d0 >> 8) & 0xfffff;
+        marker.has_pso_hash = true;
+        marker.pso_hash = static_cast<uint64_t>(q[1].data) | (static_cast<uint64_t>(q[2].data) << 32);
+        break;
+    case RgpMarkerIdentifier::LayoutTransition:
+    case RgpMarkerIdentifier::UserEvent:
+    case RgpMarkerIdentifier::Unknown: break;
+    }
+    out.rgp_markers.push_back(marker);
+}
+
+// Drain complete RGP markers from one ME/pipe userdata stream. USER_EVENT payload dwords carry four
+// little-endian string bytes each; Mesa aligns the length to a dword and omits a NUL when the string
+// length is already a multiple of four. Other identifiers use their Mesa packet length.
+void drain_markers(std::deque<UserdataDword>& q, int se, SqttDecode& out, size_t& pending) {
     constexpr uint32_t kMaxLength = 1024;
     while (!q.empty()) {
-        SqttUserEventType type;
-        if ((q.front().data & 0xf) == 5 && !user_event_header(q.front().data, type)) {
-            q.pop_front();
-            out.user_events_dropped++;
-            continue;
-        }
-        if (!user_event_header(q.front().data, type)) {
-            size_t skip = 0;
-            if (!non_user_marker_length(q, skip)) {
+        if (pending == 0 && (q.front().data & 0xf) == 5) {
+            SqttUserEventType type;
+            if (!user_event_header(q.front().data, type)) {
+                q.pop_front();
+                out.user_events_dropped++;
+                continue;
+            }
+            if (type == SqttUserEventType::Pop) {
+                SqttUserEvent e;
+                e.time = q.front().time;
+                e.se = se;
+                e.me = q.front().me;
+                e.pipe = q.front().pipe;
+                e.type = type;
+                out.user_events.push_back(e);
                 q.pop_front();
                 continue;
             }
-            if (q.size() < skip) return;
-            for (size_t i = 0; i < skip; ++i) q.pop_front();
-            continue;
-        }
-        if (type == SqttUserEventType::Pop) {
+            if (q.size() < 2) return;
+            const uint32_t length = q[1].data;
+            if (length % 4 != 0 || length > kMaxLength) {
+                q.pop_front();
+                out.user_events_dropped++;
+                continue;
+            }
+            const size_t payload = length / 4;
+            if (q.size() < 2 + payload) return;
+            std::string name;
+            name.reserve(length);
+            for (size_t i = 0; i < payload; ++i) {
+                const uint32_t word = q[i + 2].data;
+                for (int b = 0; b < 4 && name.size() < length; ++b)
+                    name.push_back(static_cast<char>((word >> (8 * b)) & 0xff));
+            }
+            const size_t nul = name.find('\0');
+            if (nul != std::string::npos) name.resize(nul);
             SqttUserEvent e;
             e.time = q.front().time;
             e.se = se;
             e.me = q.front().me;
             e.pipe = q.front().pipe;
             e.type = type;
+            e.length = length;
+            e.name = name;
             out.user_events.push_back(e);
-            q.pop_front();
+            for (size_t i = 0; i < 2 + payload; ++i) q.pop_front();
             continue;
         }
-        if (q.size() < 2) return;
-        const uint32_t length = q[1].data;
-        if (length % 4 != 0 || length > kMaxLength) {
-            q.pop_front();
-            out.user_events_dropped++;
-            continue;
+
+        size_t length = pending;
+        if (length == 0) {
+            bool known = false;
+            length = marker_packet_length(q, known);
+            if (!known) {
+                out.rgp_markers_unknown++;
+                q.pop_front();
+                continue;
+            }
+            if (length == 0) return;  // BARRIER_END needs its second dword
+            pending = length;
         }
-        const size_t payload = length / 4;
-        if (q.size() < 2 + payload) return;
-        std::string name;
-        name.reserve(length);
-        for (size_t i = 0; i < payload; ++i) {
-            const uint32_t word = q[i + 2].data;
-            for (int b = 0; b < 4 && name.size() < length; ++b)
-                name.push_back(static_cast<char>((word >> (8 * b)) & 0xff));
-        }
-        const size_t nul = name.find('\0');
-        if (nul != std::string::npos) name.resize(nul);
-        SqttUserEvent e;
-        e.time = q.front().time;
-        e.se = se;
-        e.me = q.front().me;
-        e.pipe = q.front().pipe;
-        e.type = type;
-        e.length = length;
-        e.name = name;
-        out.user_events.push_back(e);
-        for (size_t i = 0; i < 2 + payload; ++i) q.pop_front();
+        if (q.size() < length) return;
+        decode_rgp_marker(q, se, out);
+        for (size_t i = 0; i < length; ++i) q.pop_front();
+        pending = 0;
     }
 }
-
 }  // namespace
 
 bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std::string* err) {
@@ -440,6 +550,7 @@ bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std:
     std::map<int, uint64_t> running;                // gpu location -> start pc
     std::map<int, std::pair<size_t, int64_t>> run_idx;  // gpu location -> (index in out.waves, begin)
     std::map<int, std::deque<UserdataDword>> userdata;  // ME/pipe -> RGP marker dwords
+    std::map<int, size_t> userdata_pending;              // ME/pipe -> expected packet length
     std::array<std::vector<WaveBuild>, 32> slots;   // per wave slot of the traced SIMD
     std::vector<WaveBuild> traced_done;
     auto flush_slot = [&](int s) {
@@ -529,7 +640,7 @@ bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std:
                     q.pop_front();
                     out.user_events_dropped++;
                 }
-                drain_user_events(q, se, out);
+                drain_markers(q, se, out, userdata_pending[(me << 2) | pipe]);
             }
             break; }
         case T_REG_INIT: {
@@ -641,6 +752,17 @@ bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std:
         }
     }
     if (!have_header) { if (err) *err = "no SQTT header token"; return false; }
+    // A non-user marker still waiting for dwords at the end of the buffer is truncated.
+    for (auto& entry : userdata) {
+        auto& q = entry.second;
+        if (userdata_pending[entry.first] != 0) {
+            if (!q.empty()) out.rgp_markers_malformed++;
+            q.clear();
+        } else if (!q.empty() && (q.front().data & 0xf) != 5) {
+            out.rgp_markers_malformed++;
+            q.pop_front();
+        }
+    }
     {
         size_t att = 0; for (auto& w : out.waves) att += w.dispatch >= 0;
         if (att * 2 < out.waves.size()) {

@@ -51,10 +51,10 @@ int main() {
     // Version 4 SQTT header token: prefix 0010001, version in bits 7..12.
     std::vector<uint8_t> stream;
     put64(stream, 0x11ull | (4ull << 7));
-    // EVENT_WITH_DIMS and BARRIER_END payloads contain fake user-event headers; skipping the whole
-    // marker packet keeps them out of the decoded user-event stream.
+    // EVENT_WITH_DIMS payload contains fake user-event headers; skipping the whole marker packet
+    // keeps them out of the decoded user-event stream.
     marker(stream, {0x80000000u, 0x00002005u, 4u, 0x64636261u, 0u, 0u});
-    marker(stream, {0x00000004u, 0x00010000u, 0x00002005u, 4u});
+    marker(stream, {0x00000004u, 0x00010000u});  // BARRIER_END is two dwords
     marker(stream, {0x00000006u});
     marker(stream, {0x00001015u});  // identifier 5 with a nonzero reserved field
     marker(stream, user_event(2, "paged_flash_attention_decode_cm1"));
