@@ -1,5 +1,7 @@
 # OpenRGP
 
+> Fork for gfx1200 work: upstream does not apply its empty-execution-mask vector ALU classification on gfx12. This fork applies it so gfx1200 kernel traces match.
+
 Open-source reimplementation of AMD's closed-source **Radeon GPU Profiler (RGP)**,
 for reading and analyzing `.rgp` capture files produced by the **Mesa radv**
 Vulkan driver with SQTT (Shader Queue Trace & Timing) hardware tracing

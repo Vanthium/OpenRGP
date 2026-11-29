@@ -108,21 +108,19 @@ bool disassemble(const uint8_t* elf, size_t size, const std::string& mcpu, CodeO
         if (tx.find("fma_mix") != std::string::npos || tx.find("dot2") != std::string::npos) co.mixfma++;
         if (tx.find("permlane") != std::string::npos || tx.find("dpp") != std::string::npos || tx.find("swizzle") != std::string::npos) co.permute++;
     }
-    if (mcpu.rfind("gfx12", 0) != 0) {
-        // RDNA2/3 trace a VALU instruction issued with an empty exec mask as an immediate-class token. Whether the mask is
-        // empty depends on the data, so after an instruction that narrows exec every VALU up to the next branch (or
-        // exec restore) may show up as either.
-        bool narrowed = false;
-        for (auto& in : co.ins) {
-            const std::string& t = in.text;
-            bool writes_exec = t.rfind("s_and_saveexec", 0) == 0 || t.rfind("v_cmpx", 0) == 0 || (t.rfind("s_and", 0) == 0 && t.find(" exec") != std::string::npos) ||
-                               (t.rfind("s_bfe_u64 exec", 0) == 0) || (t.rfind("s_andn2", 0) == 0 && t.find(" exec") != std::string::npos);
-            bool restores = (t.rfind("s_mov_b64 exec", 0) == 0 || t.rfind("s_mov_b32 exec", 0) == 0 || t.rfind("s_or_saveexec", 0) == 0 || t.rfind("s_or_b", 0) == 0 && t.find(" exec") != std::string::npos);
-            if (restores) narrowed = false;
-            else if (in.cls == (int)InstCat::Jump || in.cls == ClsCondBranch || in.cls == ClsEnd) narrowed = false;
-            else if (writes_exec) narrowed = true;
-            else if (narrowed && in.cls == (int)InstCat::Valu) in.cls = ClsEither;
-        }
+    // Trace a VALU instruction issued with an empty exec mask as an immediate-class token. Whether the mask is
+    // empty depends on the data, so after an instruction that narrows exec every VALU up to the next branch (or
+    // exec restore) may show up as either.
+    bool narrowed = false;
+    for (auto& in : co.ins) {
+        const std::string& t = in.text;
+        bool writes_exec = t.rfind("s_and_saveexec", 0) == 0 || t.rfind("v_cmpx", 0) == 0 || (t.rfind("s_and", 0) == 0 && t.find(" exec") != std::string::npos) ||
+                           (t.rfind("s_bfe_u64 exec", 0) == 0) || (t.rfind("s_andn2", 0) == 0 && t.find(" exec") != std::string::npos);
+        bool restores = (t.rfind("s_mov_b64 exec", 0) == 0 || t.rfind("s_mov_b32 exec", 0) == 0 || t.rfind("s_or_saveexec", 0) == 0 || t.rfind("s_or_b", 0) == 0 && t.find(" exec") != std::string::npos);
+        if (restores) narrowed = false;
+        else if (in.cls == (int)InstCat::Jump || in.cls == ClsCondBranch || in.cls == ClsEnd) narrowed = false;
+        else if (writes_exec) narrowed = true;
+        else if (narrowed && in.cls == (int)InstCat::Valu) in.cls = ClsEither;
     }
     for (size_t i = 0; i < co.ins.size(); i++) {
         if (targets[i] != 0xffffffffu) { auto it = idx.find(targets[i]); if (it != idx.end()) co.ins[i].target = it->second; }
