@@ -65,6 +65,20 @@ struct SqttEvent {
     uint64_t  last_wave = 0;
 };
 
+// RADV's RGP user-event marker types (Mesa ac_sqtt.h).
+enum class SqttUserEventType : uint8_t { Trigger = 0, Pop = 1, Push = 2, ObjectName = 3, Unknown = 255 };
+const char* user_event_type_name(SqttUserEventType t);
+
+// One SQTT user-event marker recovered from USERDATA register writes.
+struct SqttUserEvent {
+    int64_t time = 0;       // shader clock
+    int se = 0;
+    uint8_t me = 0, pipe = 0;
+    SqttUserEventType type = SqttUserEventType::Unknown;
+    uint32_t length = 0;    // aligned string length in bytes, 0 for Pop
+    std::string name;       // trailing NULs removed
+};
+
 // s_ttracedata / shader data token (a value a shader wrote into the trace).
 struct SqttShaderData { int64_t time; uint32_t value; int cu, simd, slot; bool priv, shortform; };
 
@@ -87,6 +101,8 @@ struct SqttDecode {
     bool     desync = false;     // decoding stopped early because the token stream lost sync
     std::vector<SqttWave> waves;   // every wave seen in this SE (traced ones carry instructions)
     std::vector<SqttEvent> events;
+    std::vector<SqttUserEvent> user_events;
+    uint64_t user_events_dropped = 0;
     std::vector<SqttShaderData> shader_data;
     std::vector<SqttUtilCounter> util_counters;
     std::vector<SqttOtherSimd> other_simd;

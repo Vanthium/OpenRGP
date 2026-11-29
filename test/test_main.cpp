@@ -3,13 +3,14 @@
 #include <cstring>
 using namespace openrgp;
 int main(int argc, char** argv){
-    // container test: load each file, verify magic + chunk walk consistency
-    const char* files[] = {
-      "/home/fireburn/AI/llama-deep/rgp/decode_94k/decode_94k_300nodes_submit0.rgp",
-      "/home/fireburn/AI/llama-deep/rgp/decode_q8kv_32k_5tok.rgp",
-    };
+    // container test: load each supplied file, verify magic + chunk walk consistency
+    if (argc < 2) {
+        std::cerr << "usage: openrgp_test <capture>...\n";
+        return 2;
+    }
     int fails=0;
-    for(auto f: files){
+    for (int i = 1; i < argc; ++i) {
+        const char* f = argv[i];
         Profile p; std::string err;
         if(!RgpFile::load(f,p,&err)){ std::cerr<<"FAIL load "<<f<<": "<<err<<"\n"; fails++; continue; }
         auto s=summarize(p);

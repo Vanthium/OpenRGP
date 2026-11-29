@@ -22,6 +22,17 @@ const char* inst_cat_name(InstCat c) {
     return n[(int)c];
 }
 
+const char* user_event_type_name(SqttUserEventType t) {
+    switch (t) {
+    case SqttUserEventType::Trigger: return "trigger";
+    case SqttUserEventType::Pop: return "pop";
+    case SqttUserEventType::Push: return "push";
+    case SqttUserEventType::ObjectName: return "object-name";
+    case SqttUserEventType::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
 namespace {
 
 enum Tok : uint8_t {
@@ -306,6 +317,106 @@ struct Bits {
     }
 };
 
+struct UserdataDword {
+    int64_t time = 0;
+    uint8_t me = 0, pipe = 0;
+    uint32_t data = 0;
+};
+
+// Mesa's user-event header: identifier 5, reserved0:8, data_type:8, reserved1:12.
+bool user_event_header(uint32_t d, SqttUserEventType& type) {
+    if ((d & 0xf) != 5 || ((d >> 4) & 0xff) != 0 || ((d >> 20) & 0xfff) != 0) return false;
+    const unsigned raw = (d >> 12) & 0xff;
+    if (raw > 3) return false;
+    type = static_cast<SqttUserEventType>(raw);
+    return true;
+}
+
+// Skip non-user RGP markers by their Mesa-defined dword counts so payload dwords cannot be
+// mistaken for user-event headers. EXT_DWORDS in the header adds dwords after the base marker.
+bool non_user_marker_length(const std::deque<UserdataDword>& q, size_t& length) {
+    const uint32_t head = q.front().data;
+    const size_t ext = (head >> 4) & 7;
+    switch (head & 0xf) {
+    case 0: length = ((head >> 31) & 1 ? 6 : 3) + ext; return true;  // EVENT, plus thread dims
+    case 1: length = 4 + ext; return true;                           // CB_START
+    case 2: length = 3 + ext; return true;                           // CB_END
+    case 3: length = 2 + ext; return true;                           // BARRIER_START
+    case 4:                                                          // BARRIER_END
+        if (q.size() < 2) return false;
+        length = 2 + (((q[1].data >> 16) & 0xffff) * 2) + ext;  // one 2-dword marker per transition
+        return true;
+    case 6: length = 1 + ext; return true;                           // GENERAL_API
+    case 9: length = 2 + ext; return true;                           // LAYOUT_TRANSITION
+    case 0xc: length = 3 + ext; return true;                         // BIND_PIPELINE
+    default: return false;
+    }
+}
+
+// Drain complete user-event markers from one ME/pipe userdata stream. Marker payload dwords carry
+// four little-endian string bytes each; Mesa aligns the length to a dword and omits a NUL when the
+// string length is already a multiple of four.
+void drain_user_events(std::deque<UserdataDword>& q, int se, SqttDecode& out) {
+    constexpr uint32_t kMaxLength = 1024;
+    while (!q.empty()) {
+        SqttUserEventType type;
+        if ((q.front().data & 0xf) == 5 && !user_event_header(q.front().data, type)) {
+            q.pop_front();
+            out.user_events_dropped++;
+            continue;
+        }
+        if (!user_event_header(q.front().data, type)) {
+            size_t skip = 0;
+            if (!non_user_marker_length(q, skip)) {
+                q.pop_front();
+                continue;
+            }
+            if (q.size() < skip) return;
+            for (size_t i = 0; i < skip; ++i) q.pop_front();
+            continue;
+        }
+        if (type == SqttUserEventType::Pop) {
+            SqttUserEvent e;
+            e.time = q.front().time;
+            e.se = se;
+            e.me = q.front().me;
+            e.pipe = q.front().pipe;
+            e.type = type;
+            out.user_events.push_back(e);
+            q.pop_front();
+            continue;
+        }
+        if (q.size() < 2) return;
+        const uint32_t length = q[1].data;
+        if (length % 4 != 0 || length > kMaxLength) {
+            q.pop_front();
+            out.user_events_dropped++;
+            continue;
+        }
+        const size_t payload = length / 4;
+        if (q.size() < 2 + payload) return;
+        std::string name;
+        name.reserve(length);
+        for (size_t i = 0; i < payload; ++i) {
+            const uint32_t word = q[i + 2].data;
+            for (int b = 0; b < 4 && name.size() < length; ++b)
+                name.push_back(static_cast<char>((word >> (8 * b)) & 0xff));
+        }
+        const size_t nul = name.find('\0');
+        if (nul != std::string::npos) name.resize(nul);
+        SqttUserEvent e;
+        e.time = q.front().time;
+        e.se = se;
+        e.me = q.front().me;
+        e.pipe = q.front().pipe;
+        e.type = type;
+        e.length = length;
+        e.name = name;
+        out.user_events.push_back(e);
+        for (size_t i = 0; i < 2 + payload; ++i) q.pop_front();
+    }
+}
+
 }  // namespace
 
 bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std::string* err) {
@@ -328,6 +439,7 @@ bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std:
     int cur_dispatch[2][4]; for (auto& a : cur_dispatch) for (auto& v : a) v = -1;
     std::map<int, uint64_t> running;                // gpu location -> start pc
     std::map<int, std::pair<size_t, int64_t>> run_idx;  // gpu location -> (index in out.waves, begin)
+    std::map<int, std::deque<UserdataDword>> userdata;  // ME/pipe -> RGP marker dwords
     std::array<std::vector<WaveBuild>, 32> slots;   // per wave slot of the traced SIMD
     std::vector<WaveBuild> traced_done;
     auto flush_slot = [&](int s) {
@@ -407,6 +519,17 @@ bool decode_sqtt(const uint8_t* data, size_t size, int se, SqttDecode& out, std:
                 if (addr >= 0x7 && addr <= 0x9) cs_dim[me & 1][pipe][addr - 7] = data32;
                 if (addr == 0xC) wave_pgm[me & 1][pipe] = (wave_pgm[me & 1][pipe] & ~0xffffffffull) | data32;
                 else if (addr == 0xD) wave_pgm[me & 1][pipe] = (wave_pgm[me & 1][pipe] & 0xffffffffull) | ((uint64_t)data32 << 32);
+            }
+            // RADV writes RGP markers through SQ_THREAD_TRACE_USERDATA_0..3. Keep one FIFO per
+            // ME/pipe because multi-dword packets are split into register writes.
+            if (addr >= 0xC340 && addr <= 0xC343) {
+                auto& q = userdata[(me << 2) | pipe];
+                q.push_back({now, (uint8_t)me, (uint8_t)pipe, data32});
+                if (q.size() > 4096) {
+                    q.pop_front();
+                    out.user_events_dropped++;
+                }
+                drain_user_events(q, se, out);
             }
             break; }
         case T_REG_INIT: {
